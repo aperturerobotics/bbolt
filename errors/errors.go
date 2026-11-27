@@ -31,6 +31,13 @@ var (
 	// ErrLockFileChanged is returned when the lock file path no longer refers to
 	// the same open coordination file. The database must be closed and reopened.
 	ErrLockFileChanged = errors.New("lock file changed")
+
+	// ErrSyncFailed is returned, wrapping the cause, when a write
+	// transaction's Begin fails to flush the file before reusing pages from a
+	// freelist read from disk. Earlier writes to the file may not be on the
+	// drive. Begin's other errors, such as a lock or mapping failure, do not
+	// wrap it.
+	ErrSyncFailed = errors.New("sync failed")
 )
 
 // These errors can occur when beginning or committing a Tx.

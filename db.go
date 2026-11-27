@@ -1490,7 +1490,7 @@ func (db *DB) beginRWTx() (*Tx, error) {
 func (db *DB) orderWrites() error {
 	if db.file != nil && (!db.NoSync || common.IgnoreNoSync) {
 		if err := barrierfsync(db); err != nil {
-			return err
+			return fmt.Errorf("%w: order writes: %w", berrors.ErrSyncFailed, err)
 		}
 	}
 	db.adoptedFreelist = false

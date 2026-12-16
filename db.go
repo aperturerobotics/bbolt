@@ -171,6 +171,8 @@ type DB struct {
 	// still references. The next writer orders the file first. Guarded by
 	// rwlock.
 	adoptedFreelist bool
+	// orderWritesHook is Options.OrderWrites, or nil.
+	orderWritesHook func(sync func() error) error
 
 	pagePool sync.Pool
 
@@ -449,6 +451,7 @@ func newDB(options *Options) (*DB, *Options) {
 	db.Mlock = options.Mlock
 	db.MaxSize = options.MaxSize
 	db.readOnly = options.ReadOnly
+	db.orderWritesHook = options.OrderWrites
 
 	// Always load free pages in write mode.
 	if !db.readOnly {
@@ -1487,10 +1490,40 @@ func (db *DB) beginRWTx() (*Tx, error) {
 
 // orderWrites orders every earlier write to the file before later ones,
 // making the newest meta page written the crash recovery point.
+//
+// The caller holds rwlock. With Options.OrderWrites set, the barrier runs
+// inside that hook, which is called only when a barrier is due.
 func (db *DB) orderWrites() error {
 	if db.file != nil && (!db.NoSync || common.IgnoreNoSync) {
-		if err := barrierfsync(db); err != nil {
-			return fmt.Errorf("%w: order writes: %w", berrors.ErrSyncFailed, err)
+		// A failed barrier wraps ErrSyncFailed inside barrier, so a hook that
+		// returns its error unchanged preserves the wrap. Track whether the
+		// barrier actually succeeded so a hook that returns nil without
+		// running sync or after swallowing a sync failure cannot clear
+		// adoptedFreelist.
+		var synced bool
+		var syncErr error
+		barrier := func() error {
+			if err := barrierfsync(db); err != nil {
+				syncErr = fmt.Errorf("%w: order writes: %w", berrors.ErrSyncFailed, err)
+				return syncErr
+			}
+			synced = true
+			return nil
+		}
+		if hook := db.orderWritesHook; hook != nil {
+			if err := hook(barrier); err != nil {
+				return err
+			}
+			if !synced {
+				if syncErr != nil {
+					return syncErr
+				}
+				// Fail closed: clearing adoptedFreelist without the barrier
+				// would let this writer reuse pages an earlier meta needs.
+				return errors.New("order writes: OrderWrites hook returned without calling sync")
+			}
+		} else if err := barrier(); err != nil {
+			return err
 		}
 	}
 	db.adoptedFreelist = false
@@ -2259,6 +2292,34 @@ type Options struct {
 	// return empty structure in this case. This can be beneficial for
 	// performance under high-concurrency read-only transactions.
 	NoStatistics bool
+
+	// OrderWrites, when non-nil, runs the file barrier that Begin(true) takes
+	// before a writer reuses pages from a freelist read from disk. A caller
+	// that serializes its own flushes of the file (a writeback error is
+	// reported to only one fsync of an open file description) uses it to run
+	// that barrier inside its serialization.
+	//
+	// Begin calls OrderWrites at most once, only when the barrier is due (a
+	// freelist was read from disk and the file syncs), so never for a
+	// read-only transaction, with NoSync, or after a barrier has succeeded.
+	// It is called while Begin holds the DB's single-writer and meta locks,
+	// so the hook must not call Begin, View, Update, Batch or Commit on this
+	// DB. A lock the hook takes is therefore ordered after the writer and
+	// meta locks.
+	//
+	// The hook must call sync exactly once and return its error, or return a
+	// non-nil error without calling sync (for example to refuse after an
+	// earlier fatal failure). A failed sync returns an error wrapping
+	// errors.ErrSyncFailed; return it unchanged to preserve that. An error
+	// the hook returns on its own is returned from Begin as is. A hook that
+	// returns nil without calling sync fails Begin. When the hook fails,
+	// Begin releases the writer lock and returns the error, and the barrier
+	// stays due, so the next Begin(true) calls the hook again.
+	//
+	// OrderWrites applies ONLY to Begin's barrier. It is not used by Commit,
+	// CommitOrdered or any other sync: a caller that already holds its flush
+	// lock across Commit would deadlock if Commit called back into it.
+	OrderWrites func(sync func() error) error
 }
 
 func (o *Options) String() string {
@@ -2266,8 +2327,8 @@ func (o *Options) String() string {
 		return "{}"
 	}
 
-	return fmt.Sprintf("{Timeout: %s, NoGrowSync: %t, NoFreelistSync: %t, PreLoadFreelist: %t, FreelistType: %s, ReadOnly: %t, Exclusive: %t, MmapFlags: %x, InitialMmapSize: %d, PageSize: %d, MaxSize: %d, NoSync: %t, OpenFile: %p, Mlock: %t, Logger: %p, NoStatistics: %t}",
-		o.Timeout, o.NoGrowSync, o.NoFreelistSync, o.PreLoadFreelist, o.FreelistType, o.ReadOnly, o.Exclusive, o.MmapFlags, o.InitialMmapSize, o.PageSize, o.MaxSize, o.NoSync, o.OpenFile, o.Mlock, o.Logger, o.NoStatistics)
+	return fmt.Sprintf("{Timeout: %s, NoGrowSync: %t, NoFreelistSync: %t, PreLoadFreelist: %t, FreelistType: %s, ReadOnly: %t, Exclusive: %t, MmapFlags: %x, InitialMmapSize: %d, PageSize: %d, MaxSize: %d, NoSync: %t, OpenFile: %p, Mlock: %t, Logger: %p, NoStatistics: %t, OrderWrites: %p}",
+		o.Timeout, o.NoGrowSync, o.NoFreelistSync, o.PreLoadFreelist, o.FreelistType, o.ReadOnly, o.Exclusive, o.MmapFlags, o.InitialMmapSize, o.PageSize, o.MaxSize, o.NoSync, o.OpenFile, o.Mlock, o.Logger, o.NoStatistics, o.OrderWrites)
 
 }
 
